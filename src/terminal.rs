@@ -1,5 +1,7 @@
 use vte::{Params, Parser, Perform};
 
+const SCROLLBACK_LIMIT: usize = 10_000;
+
 #[derive(Clone, Copy)]
 pub struct Color {
     pub r: u8,
@@ -25,6 +27,13 @@ impl Default for Cell {
     }
 }
 
+#[derive(Clone)]
+pub struct TerminalSnapshot {
+    pub cells: Vec<Vec<Cell>>,
+    pub cols: usize,
+    pub rows: usize,
+}
+
 pub struct TerminalState {
     pub cells: Vec<Vec<Cell>>,
     pub cursor_x: usize,
@@ -34,6 +43,8 @@ pub struct TerminalState {
     current_fg: Color,
     current_bg: Color,
     parser: Parser,
+    scrollback: Vec<Vec<Cell>>,
+    scroll_offset: usize,
 }
 
 impl TerminalState {
@@ -47,20 +58,24 @@ impl TerminalState {
             current_fg: Color::WHITE,
             current_bg: Color::BLACK,
             parser: Parser::new(),
+            scrollback: Vec::new(),
+            scroll_offset: 0,
         }
     }
 
     pub fn process(&mut self, data: &[u8]) {
+        self.scroll_offset = 0;
+        let mut performer = Performer {
+            cells: &mut self.cells,
+            cursor_x: &mut self.cursor_x,
+            cursor_y: &mut self.cursor_y,
+            cols: self.cols,
+            rows: self.rows,
+            current_fg: &mut self.current_fg,
+            current_bg: &mut self.current_bg,
+            scrollback: &mut self.scrollback,
+        };
         for &byte in data {
-            let mut performer = Performer {
-                cells: &mut self.cells,
-                cursor_x: &mut self.cursor_x,
-                cursor_y: &mut self.cursor_y,
-                cols: self.cols,
-                rows: self.rows,
-                current_fg: &mut self.current_fg,
-                current_bg: &mut self.current_bg,
-            };
             self.parser.advance(&mut performer, byte);
         }
     }
@@ -74,6 +89,30 @@ impl TerminalState {
         }
         self.cursor_x = self.cursor_x.min(cols.saturating_sub(1));
         self.cursor_y = self.cursor_y.min(rows.saturating_sub(1));
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        if delta > 0 {
+            self.scroll_offset = (self.scroll_offset + delta as usize).min(self.scrollback.len());
+        } else {
+            self.scroll_offset = self.scroll_offset.saturating_sub((-delta) as usize);
+        }
+    }
+
+    pub fn snapshot(&self) -> TerminalSnapshot {
+        let n = self.scroll_offset.min(self.scrollback.len()).min(self.rows);
+        let cells = if n == 0 {
+            self.cells.clone()
+        } else {
+            let scrollback_start = self.scrollback.len() - n;
+            self.scrollback[scrollback_start..]
+                .iter()
+                .chain(self.cells[..(self.rows - n)].iter())
+                .cloned()
+                .collect()
+        };
+        TerminalSnapshot { cells, cols: self.cols, rows: self.rows }
     }
 }
 
@@ -85,12 +124,19 @@ struct Performer<'a> {
     rows: usize,
     current_fg: &'a mut Color,
     current_bg: &'a mut Color,
+    scrollback: &'a mut Vec<Vec<Cell>>,
 }
 
 impl Performer<'_> {
     fn scroll_up(&mut self) {
-        self.cells.remove(0);
-        self.cells.push(vec![Cell::default(); self.cols]);
+        self.scrollback.push(self.cells[0].clone());
+        if self.scrollback.len() > SCROLLBACK_LIMIT {
+            self.scrollback.remove(0);
+        }
+        self.cells.rotate_left(1);
+        if let Some(last_row) = self.cells.last_mut() {
+            last_row.iter_mut().for_each(|cell| *cell = Cell::default());
+        }
     }
 
     fn advance_cursor(&mut self) {

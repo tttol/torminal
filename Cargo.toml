@@ -8,7 +8,9 @@ portable-pty = "0.8"
 vte = "0.13"
 winit = "0.30"
 wgpu = "23"
-glyphon = "0.7"
+bytemuck = { version = "1.25.0", features = ["derive"] }
+fontdb = { version = "0.16.2", features = ["fs", "memmap"] }
+swash = { version = "0.1.19", features = ["render"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 pollster = "0.3"

@@ -8,59 +8,103 @@ use pty::PtySession;
 use renderer::Renderer;
 use terminal::TerminalState;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
+#[derive(Debug)]
+pub enum UserEvent {
+    PtyData(Vec<u8>),
+}
+
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    terminal: TerminalState,
+    terminal: Arc<Mutex<TerminalState>>,
     pty: Option<PtySession>,
     config: Config,
     modifiers: ModifiersState,
+    proxy: winit::event_loop::EventLoopProxy<UserEvent>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(proxy: winit::event_loop::EventLoopProxy<UserEvent>) -> Self {
         Self {
             window: None,
             renderer: None,
-            terminal: TerminalState::new(80, 24),
+            terminal: Arc::new(Mutex::new(TerminalState::new(80, 24))),
             pty: None,
             config: Config::load(),
             modifiers: ModifiersState::default(),
+            proxy,
         }
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes().with_title("torminal");
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         let renderer = pollster::block_on(Renderer::new(window.clone(), &self.config));
         let (cols, rows) = renderer.terminal_size();
-        self.terminal.resize(cols, rows);
-        let pty = PtySession::spawn(cols as u16, rows as u16).expect("zsh spawn failed");
+        self.terminal.lock().unwrap().resize(cols, rows);
+        let pty = PtySession::spawn(cols as u16, rows as u16, self.proxy.clone())
+            .expect("zsh spawn failed");
         self.renderer = Some(renderer);
         self.pty = Some(pty);
         self.window = Some(window);
     }
 
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::PtyData(data) => {
+                self.terminal.lock().unwrap().process(&data);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
             }
             WindowEvent::Resized(size) => {
-                if let Some(r) = &mut self.renderer {
-                    r.resize(size.width, size.height);
-                    let (cols, rows) = r.terminal_size();
-                    self.terminal.resize(cols, rows);
+                if let Some(renderer) = &mut self.renderer {
+                    let scale_factor = self
+                        .window
+                        .as_ref()
+                        .map(|window| window.scale_factor() as f32)
+                        .unwrap_or(1.0);
+                    renderer.reconfigure(size.width, size.height, scale_factor);
+                    let (cols, rows) = renderer.terminal_size();
+                    self.terminal.lock().unwrap().resize(cols, rows);
+                    if let Some(pty) = &self.pty {
+                        pty.resize(cols as u16, rows as u16);
+                    }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as isize,
+                    MouseScrollDelta::PixelDelta(pos) => (pos.y / 20.0) as isize,
+                };
+                if lines != 0 {
+                    self.terminal.lock().unwrap().scroll_by(lines);
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -71,22 +115,12 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Some(pty) = &mut self.pty {
-                    while let Some(data) = pty.try_read() {
-                        self.terminal.process(&data);
-                    }
-                }
-                if let Some(r) = &mut self.renderer {
-                    r.render(&self.terminal);
+                if let Some(renderer) = &mut self.renderer {
+                    let snapshot = self.terminal.lock().unwrap().snapshot();
+                    renderer.render(&snapshot);
                 }
             }
             _ => {}
-        }
-    }
-
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(w) = &self.window {
-            w.request_redraw();
         }
     }
 }
@@ -122,8 +156,9 @@ fn key_to_bytes(event: &KeyEvent, modifiers: ModifiersState) -> Option<Vec<u8>> 
 }
 
 fn main() {
-    let event_loop = EventLoop::new().unwrap();
-    event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new();
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build().unwrap();
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    let mut app = App::new(proxy);
     event_loop.run_app(&mut app).unwrap();
 }
